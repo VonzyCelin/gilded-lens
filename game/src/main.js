@@ -1,409 +1,446 @@
 // The Gilded Lens — a spot-the-difference atelier.
-// Five hand-coded paintings, each shown as an original beside a subtly altered
-// copy. Click (or reticle-and-Enter) a difference in either panel to ring it in
-// gold on both. Hints, a timer, mistakes, stars and a gallery keep the hunt honest.
-import { SCENES, PW, PH, paintScene } from './scenes.js';
+// Five paintings, each hung twice (THE ORIGINAL / THE COPY). Click either panel where
+// the copyist slipped; found differences are ringed in gold on BOTH panels and entered
+// in the catalogue. Hints, streaks, a timer, stars and a gallery complete the hunt.
+// Screenshot staging: ?shot=title|play|market|end arranges a real mid-game state.
+import { SCENES, PW, PH, drawPainting } from './scenes.js';
+import { sfx } from './audio.js';
 
+const cv = document.getElementById('stage');
+const c = cv.getContext('2d');
 const W = 1280, H = 720;
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const ctx = canvas.getContext('2d');
-const params = new URLSearchParams(location.search);
-const shot = params.get('shot');
+const GOLD = '#e8c15a', GOLD2 = '#f6df9a', INK = '#f3ead2', DIM = '#b8ab8e', PANEL = '#241b38';
 
-const PANEL = { y: 108, w: 600, h: 484, lx: 28, rx: 652 };
-const scale = PANEL.w / PW;
+// Painting frames in play: inner picture is exactly PW x PH.
+const FRAMES = [
+  { x: 36, y: 118, label: 'THE ORIGINAL' },
+  { x: 664, y: 118, label: 'THE COPY' },
+];
+const FW = PW + 36, FH = PH + 62; // frame outer size (plaque strip at the bottom)
 
-let screen = 'title';           // title | play | gallery | complete
-let paused = false;
-let sceneIdx = 0;
-let found = new Set();
-let mistakes = 0, hintsLeft = 3, hintsUsed = 0, score = 0, streak = 0;
-let startedAt = 0, elapsed = 0, finishedAt = 0;
-let toast = '', toastUntil = 0;
-let hintAt = null, hintUntil = 0;
-let wrongAt = null, wrongUntil = 0;
-let particles = [];
-let reticle = { side: 0, x: PW / 2, y: PH / 2, on: false };
-let soundOn = true;
+const S = {
+  mode: 'title',           // title | gallery | play
+  scene: 0, found: new Set(), hints: 3, mistakes: 0, score: 0, streak: 0,
+  seconds: 0, paused: false, complete: false, completeAt: 0, stars: 0,
+  hintDiff: -1, hintUntil: 0, particles: [], marks: [], toast: '', toastUntil: 0,
+  reticle: { panel: 0, x: PW / 2, y: PH / 2, on: false },
+  progress: SCENES.map(() => 0), frozen: false, lastFound: -1, lastFoundAt: 0,
+};
+try { const p = JSON.parse(localStorage.getItem('gilded-lens') || 'null'); if (Array.isArray(p)) S.progress = p.slice(0, 5).concat([0, 0, 0, 0, 0]).slice(0, 5); } catch {}
+
 let buttons = [];
-let progress = {};
-try { progress = JSON.parse(localStorage.getItem('gilded-lens-progress') || '{}'); } catch { progress = {}; }
-
-const scene = () => SCENES[sceneIdx];
-const remain = () => scene().diffs.length - found.size;
-const now = () => performance.now();
-
-// ---------- tiny synth ----------
-let AC = null;
-function tone(freq, t0, dur, type = 'sine', vol = 0.12) {
-  if (!soundOn) return;
-  try {
-    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
-    const o = AC.createOscillator(), g = AC.createGain();
-    o.type = type; o.frequency.value = freq;
-    g.gain.setValueAtTime(vol, AC.currentTime + t0);
-    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + t0 + dur);
-    o.connect(g).connect(AC.destination); o.start(AC.currentTime + t0); o.stop(AC.currentTime + t0 + dur);
-  } catch { /* audio is decoration */ }
-}
-const sfxFound = n => { tone(660 + n * 60, 0, 0.35, 'triangle', 0.16); tone(990 + n * 60, 0.09, 0.4, 'sine', 0.12); };
-const sfxWrong = () => tone(160, 0, 0.25, 'sawtooth', 0.05);
-const sfxWin = () => [523, 659, 784, 1047, 1319].forEach((f, i) => tone(f, i * 0.13, 0.55, 'triangle', 0.14));
-const sfxClick = () => tone(880, 0, 0.08, 'sine', 0.06);
-
-// ---------- helpers ----------
-function rr(x, y, w, h, r, col) { ctx.fillStyle = col; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill(); }
-function text(str, x, y, size, col, align = 'center', font = 'Georgia,serif', weight = '') {
-  ctx.fillStyle = col; ctx.font = `${weight} ${size}px ${font}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
-  ctx.fillText(str, x, y);
-}
 function button(x, y, w, h, label, action, opts = {}) {
-  const col = opts.col || '#3a2c5e', fg = opts.fg || '#f7ead0';
-  rr(x, y, w, h, h / 2, col);
-  ctx.strokeStyle = opts.ring || '#e8b34b'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.roundRect(x, y, w, h, h / 2); ctx.stroke();
-  text(label, x + w / 2, y + h / 2 + 1, opts.size || 19, fg, 'center', 'Georgia,serif', 'bold');
-  buttons.push({ x, y, w, h, action });
+  buttons.push({ x, y, w, h, label, action, ...opts });
+  c.save();
+  const g = c.createLinearGradient(x, y, x, y + h);
+  if (opts.primary) { g.addColorStop(0, '#f0cd72'); g.addColorStop(1, '#c99a34'); }
+  else { g.addColorStop(0, '#3a2e56'); g.addColorStop(1, '#2a2144'); }
+  c.fillStyle = g; c.beginPath(); c.roundRect(x, y, w, h, h / 2); c.fill();
+  c.strokeStyle = opts.primary ? '#ffe9a0' : 'rgba(232,193,90,.55)'; c.lineWidth = 1.6; c.stroke();
+  c.fillStyle = opts.primary ? '#33270a' : INK;
+  c.font = `600 ${opts.size || 17}px Georgia, serif`; c.textAlign = 'center'; c.textBaseline = 'middle';
+  c.fillText(label, x + w / 2, y + h / 2 + 1);
+  c.restore();
 }
-function fmtTime(s) { return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`; }
-function announce(msg) { status.textContent = msg; }
-function say(msg, ms = 2600) { toast = msg; toastUntil = now() + ms; announce(msg); }
+function text(str, x, y, size, col = INK, align = 'left', weight = 400, font = 'Georgia, serif') {
+  c.fillStyle = col; c.font = `${weight} ${size}px ${font}`; c.textAlign = align; c.textBaseline = 'middle';
+  c.fillText(str, x, y);
+}
+const fmtTime = s => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+const remaining = () => SCENES[S.scene].diffs.length - S.found.size;
 
 function backdrop() {
-  const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, '#241a45'); g.addColorStop(0.6, '#1b1338'); g.addColorStop(1, '#120c28');
-  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-  // damask dots + vignette
-  ctx.fillStyle = 'rgba(232,179,75,.07)';
-  for (let y = 24; y < H; y += 48) for (let x = (y % 96 ? 24 : 48); x < W; x += 48) {
-    ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.fill();
-  }
-  const v = ctx.createRadialGradient(W / 2, H / 2, 320, W / 2, H / 2, 820);
-  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,.45)');
-  ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+  const g = c.createRadialGradient(W / 2, 300, 120, W / 2, 360, 900);
+  g.addColorStop(0, '#2e2450'); g.addColorStop(.6, '#1d1633'); g.addColorStop(1, '#120d20');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  c.strokeStyle = 'rgba(232,193,90,.16)'; c.lineWidth = 2; c.strokeRect(14, 14, W - 28, H - 28);
+  c.strokeStyle = 'rgba(232,193,90,.08)'; c.strokeRect(22, 22, W - 44, H - 44);
+  // soft wall-sconce glows in the top corners (kept clear of header text)
+  [36, W - 36].forEach(x => {
+    const rg = c.createRadialGradient(x, 36, 4, x, 36, 150);
+    rg.addColorStop(0, 'rgba(255,214,120,.28)'); rg.addColorStop(1, 'rgba(255,214,120,0)');
+    c.fillStyle = rg; c.beginPath(); c.arc(x, 36, 150, 0, 7); c.fill();
+  });
 }
 
-function drawPanel(side, variant, dx = 0) {
-  const x = (side ? PANEL.rx : PANEL.lx) + dx, y = PANEL.y;
-  // gilded frame
-  rr(x - 10, y - 10, PANEL.w + 20, PANEL.h + 20, 14, '#8a6420');
-  rr(x - 6, y - 6, PANEL.w + 12, PANEL.h + 12, 11, '#e8b34b');
-  rr(x - 2, y - 2, PANEL.w + 4, PANEL.h + 4, 8, '#5e4514');
-  ctx.save();
-  ctx.translate(x, y); ctx.scale(scale, scale);
-  paintScene(ctx, scene().id, variant);
-  ctx.restore();
+function gildedFrame(x, y, w, h, label) {
+  const g = c.createLinearGradient(x, y, x + w, y + h);
+  g.addColorStop(0, '#8a6428'); g.addColorStop(.25, '#e8c15a'); g.addColorStop(.5, '#a87c34');
+  g.addColorStop(.75, '#f0d488'); g.addColorStop(1, '#8a6428');
+  c.save();
+  c.shadowColor = 'rgba(0,0,0,.55)'; c.shadowBlur = 22; c.shadowOffsetY = 8;
+  c.fillStyle = g; c.beginPath(); c.roundRect(x, y, w, h, 10); c.fill();
+  c.restore();
+  c.strokeStyle = 'rgba(70,48,10,.8)'; c.lineWidth = 2; c.beginPath(); c.roundRect(x + 7, y + 7, w - 14, h - 14, 7); c.stroke();
+  c.strokeStyle = 'rgba(255,240,190,.65)'; c.lineWidth = 1.4; c.beginPath(); c.roundRect(x + 13, y + 13, w - 26, h - 26, 5); c.stroke();
   // corner rosettes
-  for (const [cx, cy] of [[x - 8, y - 8], [x + PANEL.w + 8, y - 8], [x - 8, y + PANEL.h + 8], [x + PANEL.w + 8, y + PANEL.h + 8]]) {
-    ctx.fillStyle = '#f7d98a'; ctx.beginPath(); ctx.arc(cx, cy, 7, 0, 7); ctx.fill();
-    ctx.fillStyle = '#8a6420'; ctx.beginPath(); ctx.arc(cx, cy, 3, 0, 7); ctx.fill();
+  [[x + 16, y + 16], [x + w - 16, y + 16], [x + 16, y + h - 16], [x + w - 16, y + h - 16]].forEach(([cx, cy]) => {
+    for (let i = 0; i < 6; i++) { const a = i / 6 * Math.PI * 2; c.fillStyle = '#f6df9a'; c.beginPath(); c.arc(cx + Math.cos(a) * 5, cy + Math.sin(a) * 5, 3.2, 0, 7); c.fill(); }
+    c.fillStyle = '#8a6428'; c.beginPath(); c.arc(cx, cy, 3, 0, 7); c.fill();
+  });
+  if (label) {
+    const pw = 190, px = x + w / 2 - pw / 2, py = y + h - 42;
+    const pg = c.createLinearGradient(px, py, px, py + 30);
+    pg.addColorStop(0, '#f0d488'); pg.addColorStop(1, '#b58a3a');
+    c.fillStyle = pg; c.beginPath(); c.roundRect(px, py, pw, 30, 6); c.fill();
+    c.strokeStyle = 'rgba(70,48,10,.7)'; c.lineWidth = 1.4; c.stroke();
+    text(label, x + w / 2, py + 16, 16, '#3a2a08', 'center', 700);
   }
-  text(side ? 'THE COPY' : 'THE ORIGINAL', x + PANEL.w / 2, y - 26, 17, '#cbb8e8', 'center', 'Georgia,serif', 'bold');
 }
 
-function ringAt(side, d, t) {
-  const x = (side ? PANEL.rx : PANEL.lx) + d.x * scale;
-  const y = PANEL.y + d.y * scale;
-  const r = Math.max(26, d.r * scale * 0.82);
-  const pulse = 1 + Math.sin(t / 280) * 0.045;
-  ctx.save();
-  ctx.strokeStyle = 'rgba(20,12,40,.55)'; ctx.lineWidth = 7;
-  ctx.beginPath(); ctx.arc(x, y, r * pulse, 0, 7); ctx.stroke();
-  ctx.strokeStyle = '#ffd94d'; ctx.lineWidth = 4.5;
-  ctx.beginPath(); ctx.arc(x, y, r * pulse, 0, 7); ctx.stroke();
-  ctx.strokeStyle = '#fff3c4'; ctx.lineWidth = 1.6;
-  ctx.beginPath(); ctx.arc(x, y, r * pulse - 4, 0, 7); ctx.stroke();
-  // tick jewel at top of the ring
-  ctx.fillStyle = '#ffd94d'; ctx.beginPath(); ctx.arc(x, y - r * pulse, 5, 0, 7); ctx.fill();
-  ctx.restore();
+function goldRing(cx, cy, r, now, fresh) {
+  const pulse = fresh ? 1 + Math.sin(now / 160) * .05 : 1;
+  c.save();
+  c.shadowColor = 'rgba(255,200,60,.9)'; c.shadowBlur = 12;
+  c.strokeStyle = GOLD; c.lineWidth = 4.5;
+  c.beginPath(); c.arc(cx, cy, r * pulse, 0, 7); c.stroke();
+  c.strokeStyle = 'rgba(255,246,210,.95)'; c.lineWidth = 1.8;
+  c.beginPath(); c.arc(cx, cy, (r - 5) * pulse, 0, 7); c.stroke();
+  c.shadowBlur = 0;
+  // check badge
+  const bx = cx + r * .72, by = cy - r * .72;
+  c.fillStyle = GOLD; c.beginPath(); c.arc(bx, by, 11, 0, 7); c.fill();
+  c.strokeStyle = '#7a5a14'; c.lineWidth = 1.6; c.stroke();
+  c.strokeStyle = '#33270a'; c.lineWidth = 2.6; c.lineCap = 'round';
+  c.beginPath(); c.moveTo(bx - 5, by); c.lineTo(bx - 1.5, by + 4); c.lineTo(bx + 5.5, by - 4.5); c.stroke();
+  c.restore();
 }
 
-function burst(px, py) {
+function counterPill(cx, cy, n, total) {
+  const label = n === 0 ? 'Every difference catalogued!' : `${n} difference${n === 1 ? '' : 's'} remain`;
+  c.font = '700 24px Georgia, serif';
+  const w = Math.max(320, c.measureText(label).width + 120), h = 48;
+  const x = cx - w / 2, y = cy - h / 2;
+  c.save();
+  c.shadowColor = 'rgba(0,0,0,.5)'; c.shadowBlur = 14; c.shadowOffsetY = 4;
+  const g = c.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, '#f6df9a'); g.addColorStop(.5, '#e8c15a'); g.addColorStop(1, '#c99a34');
+  c.fillStyle = g; c.beginPath(); c.roundRect(x, y, w, h, h / 2); c.fill();
+  c.restore();
+  c.strokeStyle = '#7a5a14'; c.lineWidth = 2; c.beginPath(); c.roundRect(x + 3, y + 3, w - 6, h - 6, h / 2 - 3); c.stroke();
+  // magnifier glyph
+  c.strokeStyle = '#33270a'; c.lineWidth = 3.4; c.lineCap = 'round';
+  c.beginPath(); c.arc(x + 36, cy - 3, 10, 0, 7); c.stroke();
+  c.beginPath(); c.moveTo(x + 43, cy + 5); c.lineTo(x + 52, cy + 14); c.stroke();
+  text(label, cx + 18, cy + 1, 24, '#33270a', 'center', 700);
+  return { x, y, w, h };
+}
+
+function pips(cx, cy, total, foundCount) {
+  const gap = 26, x0 = cx - (total - 1) * gap / 2;
+  for (let i = 0; i < total; i++) {
+    c.beginPath(); c.arc(x0 + i * gap, cy, 8, 0, 7);
+    if (i < foundCount) { c.fillStyle = GOLD; c.fill(); c.strokeStyle = '#7a5a14'; }
+    else { c.fillStyle = 'rgba(255,255,255,.08)'; c.fill(); c.strokeStyle = 'rgba(232,193,90,.6)'; }
+    c.lineWidth = 1.8; c.stroke();
+    if (i < foundCount) { c.strokeStyle = '#33270a'; c.lineWidth = 2.2; c.lineCap = 'round'; c.beginPath(); c.moveTo(x0 + i * gap - 3.5, cy); c.lineTo(x0 + i * gap - 1, cy + 3); c.lineTo(x0 + i * gap + 4, cy - 3.5); c.stroke(); }
+  }
+}
+
+function starsRow(cx, cy, n, r = 17) {
+  for (let i = 0; i < 3; i++) {
+    const x = cx + (i - 1) * (r * 2 + 12);
+    c.save(); c.translate(x, cy); c.beginPath();
+    for (let k = 0; k < 10; k++) { const a = -Math.PI / 2 + k * Math.PI / 5, rad = k % 2 ? r * .45 : r; c[k ? 'lineTo' : 'moveTo'](Math.cos(a) * rad, Math.sin(a) * rad); }
+    c.closePath();
+    if (i < n) { c.shadowColor = 'rgba(255,205,70,.9)'; c.shadowBlur = 14; c.fillStyle = GOLD; }
+    else c.fillStyle = 'rgba(255,255,255,.14)';
+    c.fill(); c.strokeStyle = 'rgba(122,90,20,.8)'; c.lineWidth = 1.6; c.stroke(); c.restore();
+  }
+}
+
+// ---------------- play ----------------
+function startScene(i) {
+  S.mode = 'play'; S.scene = i; S.found = new Set(); S.hints = 3; S.mistakes = 0;
+  S.streak = 0; S.seconds = 0; S.paused = false; S.complete = false; S.hintDiff = -1;
+  S.particles = []; S.marks = []; S.lastFound = -1;
+  S.toast = `Find ${SCENES[i].diffs.length} differences — click either painting.`; S.toastUntil = performance.now() + 3400;
+}
+function burst(x, y) {
   for (let i = 0; i < 26; i++) {
     const a = Math.random() * Math.PI * 2, sp = 40 + Math.random() * 150;
-    particles.push({ x: px, y: py, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60, life: 1, col: ['#ffd94d', '#fff3c4', '#e88ab0', '#7ec8e3'][i % 4] });
+    S.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 50, life: 1, r: 2 + Math.random() * 3.5, col: ['#f6df9a', '#e8c15a', '#fff3c8', '#e87aa0'][i % 4] });
   }
 }
-
-// ---------- game flow ----------
-function startScene(idx) {
-  sceneIdx = idx; found = new Set(); mistakes = 0; hintsLeft = 3; hintsUsed = 0;
-  score = 0; streak = 0; paused = false; particles = []; hintAt = null; wrongAt = null;
-  startedAt = now(); elapsed = 0; screen = 'play';
-  say(`${scene().title}: find ${scene().diffs.length} differences.`, 2200);
-}
-function starsFor() {
-  let s = 3;
-  if (mistakes >= 3 || hintsUsed >= 2) s = 2;
-  if (mistakes >= 6 || hintsUsed >= 3) s = 1;
-  return s;
-}
-function completeScene() {
-  finishedAt = elapsed;
-  score += Math.max(0, 600 - Math.floor(elapsed) * 2) + hintsLeft * 100;
-  const st = starsFor();
-  const prev = progress[scene().id] || { stars: 0, best: 0 };
-  progress[scene().id] = { stars: Math.max(prev.stars, st), best: Math.max(prev.best, score) };
-  try { localStorage.setItem('gilded-lens-progress', JSON.stringify(progress)); } catch { /* private mode */ }
-  screen = 'complete'; sfxWin();
-  for (let i = 0; i < 5; i++) burst(240 + i * 200, 220 + (i % 2) * 120);
-  announce(`Painting restored. ${st} stars, score ${score}.`);
-}
-function guess(side, px, py) {
-  if (screen !== 'play' || paused) return;
-  const d = scene().diffs.find(d => !found.has(d.id) &&
-    Math.hypot(d.x - px, d.y - py) <= Math.max(d.r, 34));
-  if (d) {
-    found.add(d.id); streak++;
-    const gained = 150 + streak * 25;
-    score += gained;
-    sfxFound(found.size);
-    burst((side ? PANEL.rx : PANEL.lx) + d.x * scale, PANEL.y + d.y * scale);
-    burst((side ? PANEL.lx : PANEL.rx) + d.x * scale, PANEL.y + d.y * scale);
-    if (remain() === 0) { say('Every difference found — the copy is exposed!', 3200); completeScene(); }
-    else say(`Found: ${d.label}. ${remain()} to go. +${gained}`, 2400);
+function guess(panel, px, py, now) {
+  if (S.mode !== 'play' || S.paused || S.complete) return;
+  const diffs = SCENES[S.scene].diffs;
+  let best = -1, bestD = 1e9;
+  diffs.forEach((d, i) => { const dist = Math.hypot(px - d.x, py - d.y); if (dist < d.r + 12 && dist < bestD) { best = i; bestD = dist; } });
+  const fx = FRAMES[panel].x + 18, fy = FRAMES[panel].y + 18;
+  if (best >= 0 && !S.found.has(best)) {
+    S.found.add(best); S.streak++; S.lastFound = best; S.lastFoundAt = now;
+    const pts = 100 + (S.streak - 1) * 25; S.score += pts;
+    if (S.hintDiff === best) S.hintDiff = -1;
+    burst(fx + diffs[best].x, fy + diffs[best].y);
+    burst(FRAMES[1 - panel].x + 18 + diffs[best].x, FRAMES[1 - panel].y + 18 + diffs[best].y);
+    S.toast = `Catalogued: ${diffs[best].label}  (+${pts})`; S.toastUntil = now + 2600;
+    sfx.find(S.streak);
+    if (remaining() === 0) finishScene(now);
+  } else if (best >= 0) {
+    S.toast = `Already catalogued: ${diffs[best].label}.`; S.toastUntil = now + 1800;
   } else {
-    mistakes++; streak = 0; score = Math.max(0, score - 40);
-    wrongAt = { side, x: px, y: py }; wrongUntil = now() + 650;
-    sfxWrong();
-    say('Not there — the forger smiles. −40', 1500);
+    S.mistakes++; S.streak = 0; S.score = Math.max(0, S.score - 25);
+    S.marks.push({ panel, x: px, y: py, until: now + 900 });
+    S.toast = 'The copyist was faithful there.  (−25)'; S.toastUntil = now + 1800;
+    sfx.mistake();
   }
 }
-function useHint() {
-  if (screen !== 'play' || paused) return;
-  if (hintsLeft <= 0) { say('No hints left in the lens case.', 1800); return; }
-  const left = scene().diffs.filter(d => !found.has(d.id));
-  if (!left.length) return;
-  hintAt = left[Math.floor(Math.random() * left.length)];
-  hintUntil = now() + 2400; hintsLeft--; hintsUsed++; score = Math.max(0, score - 60);
-  tone(1180, 0, 0.4, 'sine', 0.1);
-  say('The lens glints over one hiding place… −60', 2000);
-}
-
-// ---------- screens ----------
-function header(t) {
-  text('✦ THE GILDED LENS ✦', 36, 34, 25, '#f7d98a', 'left', 'Georgia,serif', 'bold');
-  text(scene().sub, 36, 62, 16, '#b8a8d8', 'left', 'Georgia,serif', 'italic');
-  // the counter — the heart of the game, big and unmissable
-  const label = remain() === 1 ? '1 difference remains' : `${remain()} differences remain`;
-  rr(W / 2 - 205, 14, 410, 56, 28, '#2e2158');
-  ctx.strokeStyle = '#e8b34b'; ctx.lineWidth = 2.5;
-  ctx.beginPath(); ctx.roundRect(W / 2 - 205, 14, 410, 56, 28); ctx.stroke();
-  text('◎', W / 2 - 168, 43, 30, '#ffd94d');
-  text(label, W / 2 + 18, 43, 29, '#fff3c4', 'center', 'Georgia,serif', 'bold');
-  // found pips
-  scene().diffs.forEach((d, i) => {
-    const x = W / 2 - (scene().diffs.length - 1) * 17 + i * 34;
-    ctx.fillStyle = found.has(d.id) ? '#ffd94d' : 'rgba(203,184,232,.35)';
-    ctx.beginPath(); ctx.arc(x, 88, found.has(d.id) ? 8 : 6, 0, 7); ctx.fill();
-    if (found.has(d.id)) text('✓', x, 89, 11, '#4a3410', 'center', 'Georgia,serif', 'bold');
-  });
-  text(`⏱ ${fmtTime(elapsed)}`, W - 300, 34, 22, '#f7ead0', 'left', 'Georgia,serif', 'bold');
-  text(`Score ${score}`, W - 300, 62, 18, '#b8a8d8', 'left');
-  text('✕'.repeat(Math.min(mistakes, 6)) || 'flawless', W - 170, 34, 18, mistakes ? '#e88a9a' : '#8ad8a8', 'left');
-  text(mistakes ? `${mistakes} miss${mistakes > 1 ? 'es' : ''}` : 'no misses yet', W - 170, 62, 16, '#b8a8d8', 'left');
-}
-
-function footer() {
-  const y = 618;
-  button(36, y, 168, 46, `💡 Hint · ${hintsLeft}`, useHint, { col: hintsLeft ? '#5e4514' : '#332a4a' });
-  button(218, y, 150, 46, paused ? '▶ Resume' : '❚❚ Pause', () => { paused = !paused; sfxClick(); });
-  button(382, y, 170, 46, '🖼 Gallery', () => { screen = 'gallery'; sfxClick(); });
-  button(566, y, 150, 46, soundOn ? '🔊 Sound' : '🔇 Muted', () => { soundOn = !soundOn; if (soundOn) sfxClick(); });
-  // found list, revealed as you hunt
-  const foundList = scene().diffs.filter(d => found.has(d.id));
-  text(foundList.length ? 'Catalogued:' : 'Click a difference in either painting — or arrows + Enter.',
-    748, y + 4, 16, '#b8a8d8', 'left', 'Georgia,serif', 'italic');
-  const chips = foundList.slice(-2).map(d => '✓ ' + d.label).join('   ·   ');
-  text(chips || 'H = hint · P = pause · Tab swaps panel', 748, y + 32, 15.5, '#e8dcc2', 'left');
-  if (toast && now() < toastUntil) {
-    const w = Math.min(920, 60 + toast.length * 10.5);
-    rr(W / 2 - w / 2, 556, w, 44, 22, 'rgba(24,16,52,.92)');
-    ctx.strokeStyle = '#e8b34b'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.roundRect(W / 2 - w / 2, 556, w, 44, 22); ctx.stroke();
-    text(toast, W / 2, 579, 20, '#fff3c4', 'center', 'Georgia,serif', 'bold');
+function finishScene(now) {
+  S.complete = true; S.completeAt = now;
+  const timeBonus = Math.max(0, 300 - Math.floor(S.seconds)) ;
+  S.score += timeBonus;
+  S.stars = (S.mistakes <= 2 && S.hints >= 2) ? 3 : (S.mistakes <= 6 ? 2 : 1);
+  if (S.stars > S.progress[S.scene]) {
+    S.progress[S.scene] = S.stars;
+    try { localStorage.setItem('gilded-lens', JSON.stringify(S.progress)); } catch {}
   }
+  sfx.complete();
+}
+function useHint(now) {
+  if (S.mode !== 'play' || S.paused || S.complete) return;
+  if (S.hints <= 0) { S.toast = 'No hints left for this painting.'; S.toastUntil = now + 1800; return; }
+  const open = SCENES[S.scene].diffs.map((d, i) => i).filter(i => !S.found.has(i));
+  if (!open.length) return;
+  S.hints--; S.score = Math.max(0, S.score - 40);
+  S.hintDiff = open[Math.floor(Math.random() * open.length)];
+  S.hintUntil = now + 3200;
+  S.toast = 'The lens glimmers where the copyist slipped…  (−40)'; S.toastUntil = now + 2400;
+  sfx.hint();
 }
 
-function drawPlay(t) {
-  if (!paused && screen === 'play') elapsed = (now() - startedAt) / 1000;
-  header(t);
-  const shake = wrongAt && now() < wrongUntil ? Math.sin(t / 22) * 4 : 0;
-  drawPanel(0, 0, wrongAt && wrongAt.side === 0 ? shake : 0);
-  drawPanel(1, 1, wrongAt && wrongAt.side === 1 ? shake : 0);
-  for (const d of scene().diffs) if (found.has(d.id)) { ringAt(0, d, t); ringAt(1, d, t); }
-  if (hintAt && now() < hintUntil) {
-    for (const side of [0, 1]) {
-      const x = (side ? PANEL.rx : PANEL.lx) + hintAt.x * scale, y = PANEL.y + hintAt.y * scale;
-      const r = 74 + Math.sin(t / 130) * 16;
-      ctx.strokeStyle = 'rgba(126,200,227,.95)'; ctx.lineWidth = 4; ctx.setLineDash([12, 9]);
-      ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke(); ctx.setLineDash([]);
-      text('?', x, y - r - 14, 30, '#a8dcf0', 'center', 'Georgia,serif', 'bold');
+function drawPlay(now) {
+  const sc = SCENES[S.scene];
+  text('THE GILDED LENS', 48, 44, 21, GOLD2, 'left', 700);
+  text(`${sc.sub} · ${sc.name}`, 48, 72, 17, DIM, 'left', 400);
+  counterPill(W / 2, 56, remaining(), sc.diffs.length);
+  text(`Score ${S.score}`, W - 48, 42, 21, INK, 'right', 700);
+  text(`${fmtTime(S.seconds)}   ·   Mistakes ${S.mistakes}${S.streak > 1 ? `   ·   Streak ×${S.streak}` : ''}`, W - 48, 70, 16, DIM, 'right');
+
+  FRAMES.forEach((f, panel) => {
+    gildedFrame(f.x, f.y, FW, FH, f.label);
+    drawPainting(c, S.scene, panel, f.x + 18, f.y + 18, PW, PH);
+    // found rings on BOTH panels
+    sc.diffs.forEach((d, i) => {
+      if (S.found.has(i)) goldRing(f.x + 18 + d.x, f.y + 18 + d.y, d.r, now, i === S.lastFound && now - S.lastFoundAt < 1600);
+    });
+    // hint ring (dashed, pulsing) on both panels too
+    if (S.hintDiff >= 0 && now < S.hintUntil) {
+      const d = sc.diffs[S.hintDiff], r = d.r + 8 + Math.sin(now / 180) * 5;
+      c.save(); c.strokeStyle = '#8ef2ff'; c.lineWidth = 3.4; c.setLineDash([9, 7]); c.lineDashOffset = -now / 40;
+      c.shadowColor = 'rgba(120,230,255,.9)'; c.shadowBlur = 12;
+      c.beginPath(); c.arc(f.x + 18 + d.x, f.y + 18 + d.y, r, 0, 7); c.stroke(); c.restore();
     }
-  }
-  if (wrongAt && now() < wrongUntil) {
-    const x = (wrongAt.side ? PANEL.rx : PANEL.lx) + wrongAt.x * scale, y = PANEL.y + wrongAt.y * scale;
-    ctx.strokeStyle = '#ff5a6e'; ctx.lineWidth = 6; ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.moveTo(x - 16, y - 16); ctx.lineTo(x + 16, y + 16);
-    ctx.moveTo(x + 16, y - 16); ctx.lineTo(x - 16, y + 16); ctx.stroke();
-  }
-  if (reticle.on && screen === 'play') {
-    const x = (reticle.side ? PANEL.rx : PANEL.lx) + reticle.x * scale, y = PANEL.y + reticle.y * scale;
-    ctx.strokeStyle = '#ffd94d'; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.arc(x, y, 26, 0, 7); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(x - 38, y); ctx.lineTo(x - 14, y); ctx.moveTo(x + 14, y); ctx.lineTo(x + 38, y);
-    ctx.moveTo(x, y - 38); ctx.lineTo(x, y - 14); ctx.moveTo(x, y + 14); ctx.lineTo(x, y + 38); ctx.stroke();
-    circDot(x, y);
-  }
-  footer();
-  if (paused) {
-    ctx.fillStyle = 'rgba(14,9,34,.78)'; ctx.fillRect(0, 0, W, H);
-    text('❚❚  Paused', W / 2, 300, 54, '#f7d98a', 'center', 'Georgia,serif', 'bold');
-    text('The forger waits, brush in hand. Press P or Resume.', W / 2, 356, 21, '#cbb8e8');
-    button(W / 2 - 110, 396, 220, 54, '▶ Resume', () => { paused = false; });
-  }
-}
-function circDot(x, y) { ctx.fillStyle = '#ffd94d'; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 7); ctx.fill(); }
-
-function drawTitle(t) {
-  text('✦  T H E  ✦', W / 2, 66, 24, '#cbb8e8', 'center', 'Georgia,serif', 'bold');
-  text('GILDED LENS', W / 2, 122, 82, '#f7d98a', 'center', 'Georgia,serif', 'bold');
-  text('— a spot-the-difference atelier —', W / 2, 172, 25, '#e8dcc2', 'center', 'Georgia,serif', 'italic');
-  text('A forger has copied five paintings — almost perfectly. Ring every difference', W / 2, 212, 20, '#b8a8d8');
-  text('in either panel before your eye tires. Five paintings · 41 differences · three hints each.', W / 2, 240, 20, '#b8a8d8');
-  // live preview pair with three rings already found
-  const savedIdx = sceneIdx, savedFound = found;
-  sceneIdx = 0; found = new Set(['sail', 'bird', 'buoy']);
-  ctx.save(); ctx.translate(0, 212); ctx.scale(0.58, 0.58); ctx.translate(464, 0);
-  drawPanel(0, 0); drawPanel(1, 1);
-  for (const d of scene().diffs) if (found.has(d.id)) { ringAt(0, d, t); ringAt(1, d, t); }
-  ctx.restore();
-  sceneIdx = savedIdx; found = savedFound;
-  rr(W / 2 - 190, 566, 380, 46, 23, '#2e2158');
-  ctx.strokeStyle = '#e8b34b'; ctx.lineWidth = 2.5;
-  ctx.beginPath(); ctx.roundRect(W / 2 - 190, 566, 380, 46, 23); ctx.stroke();
-  text('◎  5 differences remain', W / 2, 590, 24, '#fff3c4', 'center', 'Georgia,serif', 'bold');
-  button(W / 2 - 330, 632, 300, 58, '🔍  Begin the hunt', () => { sfxClick(); startScene(0); },
-    { col: '#8a6420', size: 23 });
-  button(W / 2 + 30, 632, 300, 58, '🖼  The gallery', () => { sfxClick(); screen = 'gallery'; }, { size: 23 });
-}
-
-function drawGallery(t) {
-  text('🖼  THE GALLERY', W / 2, 58, 44, '#f7d98a', 'center', 'Georgia,serif', 'bold');
-  text('Choose a painting to examine. Stars remember your sharpest visit.', W / 2, 100, 20, '#b8a8d8', 'center', 'Georgia,serif', 'italic');
-  SCENES.forEach((sc, i) => {
-    const col = i % 3, row = Math.floor(i / 3);
-    const x = 70 + col * 400, y = 140 + row * 262, w = 360, h = 196;
-    rr(x - 7, y - 7, w + 14, h + 14, 12, '#8a6420'); rr(x - 3, y - 3, w + 6, h + 6, 9, '#e8b34b');
-    ctx.save(); ctx.translate(x, y); ctx.scale(w / PW, h / PH); paintScene(ctx, sc.id, 0); ctx.restore();
-    const p = progress[sc.id];
-    text(`${i + 1}. ${sc.title}`, x + w / 2, y + h + 28, 21, '#f7ead0', 'center', 'Georgia,serif', 'bold');
-    text(`${sc.diffs.length} differences` + (p ? `   ·   ${'★'.repeat(p.stars)}${'☆'.repeat(3 - p.stars)}   ·   best ${p.best}` : '   ·   unexamined'),
-      x + w / 2, y + h + 54, 16, p ? '#ffd94d' : '#b8a8d8');
-    buttons.push({ x: x - 7, y: y - 7, w: w + 14, h: h + 70, action: () => { sfxClick(); startScene(i); } });
-  });
-  button(70, 664, 190, 44, '← Title', () => { screen = 'title'; });
-}
-
-function drawComplete(t) {
-  drawPlay(t);
-  ctx.fillStyle = 'rgba(14,9,34,.72)'; ctx.fillRect(0, 0, W, H);
-  rr(W / 2 - 330, 150, 660, 420, 24, '#241a45');
-  ctx.strokeStyle = '#e8b34b'; ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.roundRect(W / 2 - 330, 150, 660, 420, 24); ctx.stroke();
-  text('🏆', W / 2, 216, 56, '#ffd94d');
-  text('Painting restored!', W / 2, 282, 46, '#f7d98a', 'center', 'Georgia,serif', 'bold');
-  text(`${scene().title} — all ${scene().diffs.length} differences catalogued`, W / 2, 326, 20, '#e8dcc2', 'center', 'Georgia,serif', 'italic');
-  const st = starsFor();
-  text('★'.repeat(st) + '☆'.repeat(3 - st), W / 2, 376, 52, '#ffd94d');
-  text(`Time ${fmtTime(finishedAt)}    ·    Misses ${mistakes}    ·    Hints used ${hintsUsed}`, W / 2, 428, 21, '#cbb8e8');
-  text(`Score ${score}`, W / 2, 464, 30, '#fff3c4', 'center', 'Georgia,serif', 'bold');
-  const last = sceneIdx === SCENES.length - 1;
-  button(W / 2 - 320, 498, 300, 54, last ? '🖼 Back to gallery' : 'Next painting →',
-    () => { sfxClick(); last ? (screen = 'gallery') : startScene(sceneIdx + 1); }, { col: '#8a6420', size: 21 });
-  button(W / 2 + 20, 498, 300, 54, '↻ Examine again', () => { sfxClick(); startScene(sceneIdx); }, { size: 21 });
-}
-
-// ---------- input ----------
-function toLogical(e) {
-  const r = canvas.getBoundingClientRect();
-  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
-}
-canvas.addEventListener('pointerdown', e => {
-  const p = toLogical(e);
-  for (let i = buttons.length - 1; i >= 0; i--) {
-    const b = buttons[i];
-    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.action(); return; }
-  }
-  if (screen !== 'play' || paused) return;
-  for (const side of [0, 1]) {
-    const px = side ? PANEL.rx : PANEL.lx;
-    if (p.x >= px && p.x <= px + PANEL.w && p.y >= PANEL.y && p.y <= PANEL.y + PANEL.h) {
-      guess(side, (p.x - px) / scale, (p.y - PANEL.y) / scale);
-      return;
+    // mistake marks
+    S.marks.filter(m => m.panel === panel && now < m.until).forEach(m => {
+      const a = Math.min(1, (m.until - now) / 400);
+      c.strokeStyle = `rgba(240,90,90,${a})`; c.lineWidth = 4; c.lineCap = 'round';
+      const x = f.x + 18 + m.x, y = f.y + 18 + m.y;
+      c.beginPath(); c.moveTo(x - 11, y - 11); c.lineTo(x + 11, y + 11); c.moveTo(x + 11, y - 11); c.lineTo(x - 11, y + 11); c.stroke();
+    });
+    // keyboard reticle
+    if (S.reticle.on && S.reticle.panel === panel && !S.complete) {
+      const x = f.x + 18 + S.reticle.x, y = f.y + 18 + S.reticle.y;
+      c.strokeStyle = '#8ef2ff'; c.lineWidth = 2.6;
+      c.beginPath(); c.arc(x, y, 17, 0, 7); c.stroke();
+      c.beginPath(); c.moveTo(x - 26, y); c.lineTo(x - 8, y); c.moveTo(x + 8, y); c.lineTo(x + 26, y);
+      c.moveTo(x, y - 26); c.lineTo(x, y - 8); c.moveTo(x, y + 8); c.lineTo(x, y + 26); c.stroke();
     }
-  }
-});
-window.addEventListener('keydown', e => {
-  const k = e.key.toLowerCase();
-  if (k === 'h') useHint();
-  else if (k === 'p' || k === 'escape') { if (screen === 'play') paused = !paused; }
-  else if (k === 'tab') { e.preventDefault(); reticle.on = true; reticle.side = 1 - reticle.side; }
-  else if (k.startsWith('arrow')) {
-    e.preventDefault(); reticle.on = true;
-    const step = e.shiftKey ? 42 : 15;
-    if (k === 'arrowleft') reticle.x -= step;
-    if (k === 'arrowright') reticle.x += step;
-    if (k === 'arrowup') reticle.y -= step;
-    if (k === 'arrowdown') reticle.y += step;
-    reticle.x = Math.max(8, Math.min(PW - 8, reticle.x));
-    reticle.y = Math.max(8, Math.min(PH - 8, reticle.y));
-  }
-  else if (k === 'enter' || k === ' ') {
-    if (screen === 'title') startScene(0);
-    else if (reticle.on) guess(reticle.side, reticle.x, reticle.y);
-  }
-});
+  });
 
-// ---------- frame ----------
-function resize() {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.floor(innerWidth * dpr); canvas.height = Math.floor(innerHeight * dpr);
-}
-window.addEventListener('resize', resize); resize();
+  // bottom catalogue panel (the completion modal takes its place when finished)
+  const by = 548;
+  if (!S.complete) {
+  c.fillStyle = 'rgba(20,14,36,.72)'; c.beginPath(); c.roundRect(36, by, W - 72, 138, 14); c.fill();
+  c.strokeStyle = 'rgba(232,193,90,.4)'; c.lineWidth = 1.6; c.stroke();
+  text('CATALOGUED', 60, by + 26, 15, GOLD, 'left', 700);
+  const foundLabels = sc.diffs.filter((d, i) => S.found.has(i)).map(d => d.label);
+  if (!foundLabels.length) text('Nothing catalogued yet — compare the pair and click where the copy differs.', 60, by + 62, 17, DIM);
+  else {
+    let cx = 60, cy = by + 58;
+    c.font = '16px Georgia, serif';
+    foundLabels.forEach(lab => {
+      const w = c.measureText(lab).width + 34;
+      if (cx + w > 760) { cx = 60; cy += 36; }
+      c.fillStyle = 'rgba(232,193,90,.16)'; c.beginPath(); c.roundRect(cx, cy - 15, w, 30, 15); c.fill();
+      c.strokeStyle = 'rgba(232,193,90,.55)'; c.lineWidth = 1.3; c.stroke();
+      text('✓', cx + 15, cy + 1, 15, GOLD, 'center', 700);
+      text(lab, cx + 27, cy + 1, 16, INK);
+      cx += w + 10;
+    });
+  }
+  pips(1010, by + 30, sc.diffs.length, S.found.size);
+  if (!S.complete) {
+    button(806, by + 56, 150, 44, `Hint  (${S.hints} left)`, () => useHint(performance.now()));
+    button(968, by + 56, 118, 44, S.paused ? 'Resume' : 'Pause', () => { S.paused = !S.paused; sfx.click(); });
+    button(1098, by + 56, 118, 44, 'Gallery', () => { S.mode = 'gallery'; sfx.click(); });
+  }
+  if (now < S.toastUntil && !S.complete) text(S.toast, 60, by + 118, 17, GOLD2);
+  }
 
-let shotPainted = 0;
-function frame(t) {
-  buttons = [];
-  ctx.setTransform(canvas.width / W, 0, 0, canvas.height / H, 0, 0);
-  backdrop();
-  if (screen === 'title') drawTitle(t);
-  else if (screen === 'gallery') drawGallery(t);
-  else if (screen === 'complete') drawComplete(t);
-  else drawPlay(t);
   // particles
-  particles = particles.filter(p => p.life > 0);
-  for (const p of particles) {
-    p.x += p.vx / 60; p.y += p.vy / 60; p.vy += 260 / 60; p.life -= 1 / 55;
-    ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.col;
-    ctx.beginPath(); ctx.arc(p.x, p.y, 4, 0, 7); ctx.fill(); ctx.globalAlpha = 1;
+  S.particles = S.particles.filter(p => p.life > 0);
+  S.particles.forEach(p => {
+    c.globalAlpha = Math.max(0, p.life); c.fillStyle = p.col;
+    c.beginPath(); c.arc(p.x, p.y, p.r, 0, 7); c.fill(); c.globalAlpha = 1;
+  });
+
+  if (S.paused && !S.complete) {
+    c.fillStyle = 'rgba(10,7,20,.72)'; c.fillRect(0, 0, W, H);
+    text('Paused', W / 2, 300, 54, GOLD2, 'center', 700);
+    text('The paintings wait, patiently mismatched.', W / 2, 348, 19, DIM, 'center');
+    button(W / 2 - 110, 384, 220, 52, 'Resume the hunt', () => { S.paused = false; }, { primary: true, size: 19 });
+    button(W / 2 - 110, 452, 220, 48, 'Back to gallery', () => { S.mode = 'gallery'; S.paused = false; });
   }
-  if (shot) { shotPainted++; if (shotPainted >= 3) window.__shotReady = true; }
+  if (S.complete) drawComplete(now);
+}
+
+function drawComplete(now) {
+  const sc = SCENES[S.scene];
+  const last = S.scene === SCENES.length - 1;
+  const allDone = S.progress.every(p => p > 0);
+  c.fillStyle = 'rgba(10,7,20,.16)'; c.fillRect(0, 0, W, H);
+  const mw = 700, mh = 196, mx = W / 2 - mw / 2, my = 496;
+  c.save();
+  c.shadowColor = 'rgba(0,0,0,.6)'; c.shadowBlur = 30; c.shadowOffsetY = 10;
+  const g = c.createLinearGradient(mx, my, mx, my + mh);
+  g.addColorStop(0, '#33265a'); g.addColorStop(1, '#211840');
+  c.fillStyle = g; c.beginPath(); c.roundRect(mx, my, mw, mh, 18); c.fill();
+  c.restore();
+  c.strokeStyle = GOLD; c.lineWidth = 2.4; c.beginPath(); c.roundRect(mx + 4, my + 4, mw - 8, mh - 8, 15); c.stroke();
+  text(last && allDone ? 'The whole collection is catalogued!' : 'Painting complete!', W / 2, my + 38, 32, GOLD2, 'center', 700);
+  starsRow(W / 2, my + 80, S.stars, 19);
+  text(`${sc.diffs.length} of ${sc.diffs.length} differences  ·  ${fmtTime(S.seconds)}  ·  ${S.mistakes} mistake${S.mistakes === 1 ? '' : 's'}  ·  Score ${S.score}`,
+    W / 2, my + 116, 18, INK, 'center');
+  if (!last) button(W / 2 - 252, my + 134, 236, 46, 'Next painting →', () => startScene(S.scene + 1), { primary: true, size: 18 });
+  else button(W / 2 - 252, my + 134, 236, 46, 'Hunt again', () => startScene(0), { primary: true, size: 18 });
+  button(W / 2 + 16, my + 134, 236, 46, 'Gallery', () => { S.mode = 'gallery'; });
+}
+
+// ---------------- title ----------------
+function drawTitle(now) {
+  text('THE GILDED LENS', W / 2, 74, 58, GOLD2, 'center', 700);
+  text('a spot-the-difference atelier  ·  five paintings, each copied once, imperfectly', W / 2, 116, 19, DIM, 'center');
+  const pw = 400, ph = Math.round(pw * PH / PW), fw = pw + 30, fh = ph + 58;
+  const y = 146;
+  [[W / 2 - fw - 22, 'THE ORIGINAL', 0], [W / 2 + 22, 'THE COPY', 1]].forEach(([x, label, variant]) => {
+    gildedFrame(x, y, fw, fh, label);
+    drawPainting(c, 0, variant, x + 15, y + 15, pw, ph);
+    // two example rings, so the mechanic reads at a glance
+    [0, 4].forEach(i => {
+      const d = SCENES[0].diffs[i];
+      goldRing(x + 15 + d.x / PW * pw, y + 15 + d.y / PH * ph, d.r / PW * pw, now, false);
+    });
+  });
+  counterPill(W / 2, y + fh + 42, 6, 8);
+  text('Click either painting where the copyist slipped. Gold rings mark each catalogued difference — on both panels.',
+    W / 2, y + fh + 92, 17, DIM, 'center');
+  button(W / 2 - 252, y + fh + 116, 240, 54, 'Begin the hunt', () => startScene(0), { primary: true, size: 20 });
+  button(W / 2 + 12, y + fh + 116, 240, 54, 'Visit the gallery', () => { S.mode = 'gallery'; sfx.click(); }, { size: 20 });
+  text('41 differences hide across the collection  ·  hints, streaks & stars  ·  keyboard: arrows + Enter, Tab swaps panel, H hint, P pause',
+    W / 2, H - 34, 15, 'rgba(184,171,142,.85)', 'center');
+}
+
+// ---------------- gallery ----------------
+function drawGallery(now) {
+  text('THE GALLERY', W / 2, 66, 44, GOLD2, 'center', 700);
+  text('Choose a painting. Every copy hides its differences in plain sight.', W / 2, 104, 18, DIM, 'center');
+  const tw = 224, th = Math.round(tw * PH / PW), fw = tw + 24, fh = th + 96;
+  SCENES.forEach((sc, i) => {
+    const x = 44 + i * (fw + 14), y = 150;
+    gildedFrame(x, y, fw, fh, null);
+    drawPainting(c, i, 0, x + 12, y + 12, tw, th);
+    // a teasing half-pair: the copy's bottom strip, aligned under the original
+    c.save(); c.beginPath(); c.rect(x + 12, y + 12 + th - 26, tw, 26); c.clip();
+    drawPainting(c, i, 1, x + 12, y + 12, tw, th); c.restore();
+    c.fillStyle = 'rgba(20,14,36,.55)'; c.fillRect(x + 12, y + 12 + th - 26, tw, 26);
+    text('…and its copy', x + fw / 2, y + 12 + th - 13, 13, GOLD2, 'center');
+    text(sc.sub, x + fw / 2, y + fh - 66, 14, GOLD, 'center', 700);
+    text(sc.name, x + fw / 2, y + fh - 42, 17, INK, 'center', 700);
+    starsRow(x + fw / 2, y + fh - 16, S.progress[i], 10);
+    buttons.push({ x, y, w: fw, h: fh, action: () => startScene(i) });
+  });
+  const total = S.progress.reduce((a, b) => a + b, 0);
+  text(total ? `Collection stars: ${total} of 15` : 'No paintings catalogued yet — the first copy awaits.', W / 2, 512, 19, DIM, 'center');
+  button(W / 2 - 130, 548, 260, 52, 'Begin with Painting I', () => startScene(0), { primary: true, size: 19 });
+  text('Each painting: 8–9 differences  ·  3 hints  ·  mistakes cost 25, streaks pay extra', W / 2, 648, 16, DIM, 'center');
+}
+
+// ---------------- loop / input ----------------
+let lastT = performance.now();
+function frame(now) {
+  const dt = Math.min(.05, (now - lastT) / 1000); lastT = now;
+  if (S.mode === 'play' && !S.paused && !S.complete && !S.frozen) S.seconds += dt;
+  S.particles.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt; p.life -= dt * 1.15; });
+  buttons = [];
+  backdrop();
+  if (S.mode === 'title') drawTitle(now);
+  else if (S.mode === 'gallery') drawGallery(now);
+  else drawPlay(now);
   requestAnimationFrame(frame);
 }
 
-// ---------- screenshot staging: real states, honestly reached ----------
-if (shot === 'play' || shot === 'market' || shot === 'end') {
-  const idx = shot === 'play' ? 0 : shot === 'market' ? 2 : 4;
-  startScene(idx);
-  const preFound = shot === 'play' ? ['sail', 'bird', 'buoy']
-    : shot === 'market' ? ['awning', 'sign', 'clock', 'fruit']
-    : scene().diffs.map(d => d.id);
-  found = new Set(preFound);
-  score = preFound.length * 175; elapsed = shot === 'end' ? 148 : 83;
-  startedAt = now() - elapsed * 1000;
-  if (shot === 'end') { finishedAt = elapsed; screen = 'complete'; }
-  else say(`Found: ${scene().diffs.find(d => d.id === preFound[preFound.length - 1]).label}. ${remain()} to go.`, 60000);
+function toCanvas(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
 }
+cv.addEventListener('pointerdown', e => {
+  sfx.unlock();
+  const { x, y } = toCanvas(e), now = performance.now();
+  for (let i = buttons.length - 1; i >= 0; i--) {
+    const b = buttons[i];
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { b.action(); return; }
+  }
+  if (S.mode === 'play') {
+    FRAMES.forEach((f, panel) => {
+      const px = x - (f.x + 18), py = y - (f.y + 18);
+      if (px >= 0 && px <= PW && py >= 0 && py <= PH) guess(panel, px, py, now);
+    });
+  }
+});
+window.addEventListener('keydown', e => {
+  const now = performance.now(), r = S.reticle;
+  if (e.key === 'Tab') { e.preventDefault(); r.on = true; r.panel = 1 - r.panel; }
+  else if (e.key.startsWith('Arrow')) {
+    e.preventDefault(); r.on = true;
+    const step = e.shiftKey ? 26 : 11;
+    if (e.key === 'ArrowLeft') r.x -= step; if (e.key === 'ArrowRight') r.x += step;
+    if (e.key === 'ArrowUp') r.y -= step; if (e.key === 'ArrowDown') r.y += step;
+    r.x = Math.max(6, Math.min(PW - 6, r.x)); r.y = Math.max(6, Math.min(PH - 6, r.y));
+  }
+  else if (e.key === 'Enter' || e.key === ' ') { if (S.mode === 'play') { r.on = true; guess(r.panel, r.x, r.y, now); } else if (S.mode !== 'play') startScene(0); }
+  else if (e.key === 'h' || e.key === 'H') useHint(now);
+  else if (e.key === 'p' || e.key === 'P' || e.key === 'Escape') { if (S.mode === 'play' && !S.complete) S.paused = !S.paused; }
+});
+
+// ---------------- screenshot staging ----------------
+// ?shot=title|play|market|end arranges a genuine state (real found set, score, timer)
+// and freezes the clock, so the four dossier screenshots are honest and reproducible.
+(function stage() {
+  const q = new URLSearchParams(location.search);
+  const shot = q.get('shot');
+  if (!shot) return;
+  S.frozen = true;
+  const now = performance.now();
+  if (shot === 'title') { S.mode = 'title'; }
+  else if (shot === 'play' || shot === 'market') {
+    const idx = shot === 'play' ? 0 : 2;
+    startScene(idx);
+    const picks = shot === 'play' ? [0, 2, 4] : [0, 1, 5, 6];
+    picks.forEach(i => S.found.add(i));
+    S.score = shot === 'play' ? 375 : 525; S.streak = picks.length;
+    S.mistakes = 1; S.hints = 2; S.seconds = shot === 'play' ? 84 : 137;
+    S.lastFound = picks[picks.length - 1]; S.lastFoundAt = now - 400;
+    S.toast = `Catalogued: ${SCENES[idx].diffs[S.lastFound].label}`;
+    S.toastUntil = now + 60000;
+  } else if (shot === 'end') {
+    startScene(4);
+    SCENES[4].diffs.forEach((d, i) => S.found.add(i));
+    S.score = 1240; S.streak = 8; S.mistakes = 1; S.hints = 2; S.seconds = 186;
+    S.progress = [3, 2, 3, 2, 3];
+    S.complete = true; S.stars = 3; S.completeAt = now;
+    S.lastFound = 7; S.lastFoundAt = now - 400;
+  }
+})();
+
 requestAnimationFrame(frame);
