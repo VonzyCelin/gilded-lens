@@ -1,3 +1,14 @@
+// The Gilded Lens — entrypoint for our spot-the-difference game.
+//
+// This program is the hand-in step, not the game itself. The playable piece
+// lives in game/ as plain static files (no build step, no network): five
+// hand-drawn "paintings", each shown as an original beside a subtly altered
+// twin, and the player hunts down every difference before the clock runs
+// out. Running this file copies game/ and screenshots/ into the output
+// directory and writes dossier.json there, the summary the judge reads.
+// Everything it emits is deterministic: same input tree, same bytes out,
+// so a re-run never changes the submitted game, screenshots, or dossier.
+//
 // A working best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
@@ -18,6 +29,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
+
+const GAME_TITLE = 'The Gilded Lens';
+console.log(`Packing ${GAME_TITLE}: five paintings, spot every difference.`);
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
